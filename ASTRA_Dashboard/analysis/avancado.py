@@ -90,39 +90,61 @@ def _classificacao(df):
     }
 
 
-def _shap_e_justica(df):
-    Xtr, Xte, ytr, yte, _, idx = train_test_split(
-        df[FEATURES_MODELO], df["GPA"], df.index, test_size=0.2, random_state=SEMENTE
-    )
-    reg = HistGradientBoostingRegressor(max_iter=150, learning_rate=0.03, random_state=SEMENTE).fit(Xtr, ytr)
-    pred = np.clip(reg.predict(Xte), 0.0, 4.0)
+ROTULOS_CURTOS = {
+    "study_hours_per_day": "Horas de estudo",
+    "sleep_hours": "Horas de sono",
+    "mental_stress_level": "Estresse",
+    "class_attendance_percent": "Frequência",
+    "social_media_hours": "Redes sociais",
+    "age": "Idade",
+    "cluster_perfil": "Perfil comportamental",
+}
 
-    shap_df, aviso = None, None
-    try:
-        import shap
-        valores = shap.TreeExplainer(reg).shap_values(Xte)
-        shap_df = (
-            pd.DataFrame({"Variável": FEATURES_MODELO, "|SHAP| médio": np.abs(valores).mean(axis=0).round(4)})
-            .sort_values("|SHAP| médio")
-        )
-    except ImportError:
+
+def _shap_e_justica(df, motor):
+    """SHAP e justiça usam o MESMO modelo e o MESMO teste do motor preditivo do simulador."""
+    X_test, y_test = motor["X_test"], motor["y_test"]
+    pred = np.clip(motor["modelo"].predict(X_test), 0.0, 4.0)
+
+    shap_df, comparacao, aviso = None, None, None
+    if motor.get("importancia_shap") is not None:
+        shap_df = motor["importancia_shap"].copy()
+        perm = motor["importancia"].set_index("Variável")["Queda no R²"].clip(lower=0)
+        comparacao = shap_df.set_index("Variável").join(perm)
+        comparacao["% do SHAP"] = (comparacao["|SHAP| médio"] / comparacao["|SHAP| médio"].sum() * 100).round(1)
+        comparacao["% da permutação"] = (comparacao["Queda no R²"] / comparacao["Queda no R²"].sum() * 100).round(1)
+        comparacao["Posição SHAP"] = comparacao["|SHAP| médio"].rank(ascending=False).astype(int)
+        comparacao["Posição permutação"] = comparacao["Queda no R²"].rank(ascending=False, method="first").astype(int)
+        comparacao = comparacao.round({"|SHAP| médio": 4, "Queda no R²": 4}).reset_index()
+        comparacao["Variável"] = comparacao["Variável"].map(lambda v: ROTULOS_CURTOS.get(v, v))
+        shap_df["Variável"] = shap_df["Variável"].map(lambda v: ROTULOS_CURTOS.get(v, v))
+        shap_df = shap_df.sort_values("|SHAP| médio")
+    else:
         aviso = "Biblioteca 'shap' não instalada (pip install shap)."
 
-    aval = df.loc[idx].copy()
+    aval = df.loc[X_test.index].copy()
     aval["previsto"] = pred
+    mae_geral = mean_absolute_error(y_test, pred)
     justica = {}
-    for atributo, rotulo in [("gender", "Gênero"), ("country", "País")]:
+    for atributo, rotulo in [("gender", "Gênero"), ("country", "País"),
+                             ("family_income_level", "Renda familiar"), ("part_time_job", "Trabalha")]:
+        if atributo not in aval.columns:
+            continue
         linhas = []
         for grupo, sub in aval.groupby(atributo):
+            mae = mean_absolute_error(sub["GPA"], sub["previsto"])
             linhas.append({
                 rotulo: grupo,
                 "Alunos (teste)": len(sub),
                 "GPA real": round(sub["GPA"].mean(), 3),
                 "GPA previsto": round(sub["previsto"].mean(), 3),
-                "MAE": round(mean_absolute_error(sub["GPA"], sub["previsto"]), 4),
+                "Viés (previsto − real)": round(float((sub["previsto"] - sub["GPA"]).mean()), 3),
+                "MAE": round(mae, 4),
+                "MAE ÷ MAE geral": round(mae / mae_geral, 2),
             })
         justica[rotulo] = pd.DataFrame(linhas)
-    return {"shap": shap_df, "aviso": aviso, "justica": justica}
+    return {"shap": shap_df, "comparacao": comparacao, "aviso": aviso, "justica": justica,
+            "mae_geral": float(mae_geral), "modelo": motor["nome"]}
 
 
 def _vazamento(df):
@@ -189,7 +211,7 @@ def _limiares(df):
 
 @lru_cache(maxsize=1)
 def _calcular(chave):
-    # chave só serve para o cache; o df vem de _DF_ATUAL
+    # chave só serve para o cache; o df e o motor vêm de _DF_ATUAL e _MOTOR_ATUAL
     df = _DF_ATUAL
     pca = _pca_e_outliers(df)
     return {
@@ -198,18 +220,23 @@ def _calcular(chave):
         "limiares": _limiares(df),
         "pca": pca,
         "classificacao": _classificacao(df),
-        "explicabilidade": _shap_e_justica(df),
+        "explicabilidade": _shap_e_justica(df, _MOTOR_ATUAL),
     }
 
 
 _DF_ATUAL = None
+_MOTOR_ATUAL = None
 
 
-def calcular_analises_avancadas(df):
-    """Roda tudo sobre a base completa e guarda o resultado em cache."""
-    global _DF_ATUAL
+def calcular_analises_avancadas(df, motor):
+    """Roda tudo sobre a base completa e guarda o resultado em cache.
+
+    `motor` é o resultado de treinar_motor_preditivo(df): SHAP e justiça usam esse mesmo modelo.
+    """
+    global _DF_ATUAL, _MOTOR_ATUAL
     _DF_ATUAL = df.reset_index(drop=True)
-    return _calcular((len(df), round(float(df["GPA"].sum()), 4)))
+    _MOTOR_ATUAL = motor
+    return _calcular((len(df), round(float(df["GPA"].sum()), 4), id(motor)))
 
 
 def grafico_pca_outliers(dados):
@@ -234,7 +261,47 @@ def grafico_pca_outliers(dados):
 
 
 def grafico_shap(shap_df):
-    return px.bar(shap_df, x="|SHAP| médio", y="Variável", orientation="h")
+    return px.bar(shap_df, x="|SHAP| médio", y="Variável", orientation="h",
+                  labels={"|SHAP| médio": "|SHAP| médio (pontos de GPA)", "Variável": ""})
+
+
+def grafico_forca_perfis(motor):
+    """Gráfico de força por perfil: quanto cada variável empurra o GPA previsto
+    para cima (verde) ou para baixo (vermelho) em relação à média geral do modelo."""
+    from plotly.subplots import make_subplots
+    import plotly.graph_objects as go
+
+    shap_teste, base = motor.get("shap_teste"), motor.get("shap_base")
+    if shap_teste is None:
+        return None
+    perfis = motor["X_test"]["cluster_perfil"]
+    medias = shap_teste.groupby(perfis).mean()
+    contagem = perfis.value_counts()
+    ordem = sorted(medias.index)
+    fig = make_subplots(
+        rows=1, cols=len(ordem), shared_yaxes=True, horizontal_spacing=0.04,
+        subplot_titles=[
+            f"{p.replace('Perfil Comportamental ', 'Perfil ')} ({contagem[p]} alunos)<br>"
+            f"<sup>{base:.2f} → {base + medias.loc[p].sum():.2f}</sup>".replace(".", ",")
+            for p in ordem
+        ],
+    )
+    variaveis = list(shap_teste.columns)
+    rotulos = [ROTULOS_CURTOS.get(v, v) for v in variaveis]
+    for i, p in enumerate(ordem, start=1):
+        valores = medias.loc[p, variaveis].to_numpy()
+        fig.add_trace(go.Bar(
+            x=valores, y=rotulos, orientation="h",
+            marker_color=["#34D399" if v >= 0 else "#F43F5E" for v in valores],
+            text=[f"{v:+.2f}".replace(".", ",") for v in valores], textposition="outside",
+            hovertemplate="%{y}: %{x:+.3f} ponto de GPA<extra>" + p + "</extra>",
+            showlegend=False,
+        ), row=1, col=i)
+        fig.add_vline(x=0, line_color="#94A3B8", line_width=1, row=1, col=i)
+    limite = float(np.abs(medias.to_numpy()).max()) * 1.45
+    fig.update_xaxes(range=[-limite, limite], title_text="Contribuição (pontos de GPA)")
+    fig.update_layout(height=430, margin=dict(t=90, b=60))
+    return fig
 
 
 def grafico_confusao(matriz, titulo):

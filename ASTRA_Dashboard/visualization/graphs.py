@@ -1,9 +1,15 @@
 import plotly.express as px
 import plotly.graph_objects as go
+import plotly.io as pio
 import numpy as np
 import pandas as pd
 from plotly.subplots import make_subplots
-import statsmodels
+from scipy.ndimage import gaussian_filter
+from scipy.stats import gaussian_kde
+
+# Números dos gráficos no padrão brasileiro: vírgula decimal e ponto de milhar.
+pio.templates["astra_br"] = go.layout.Template(layout={"separators": ",."})
+pio.templates.default = f"{pio.templates.default}+astra_br"
 
 try:
     from visualization.style import estilizar_grafico, ASTRA_COLORS, CATEGORICAL_PALETTE
@@ -11,16 +17,19 @@ except ImportError:
     from ASTRA_Dashboard.visualization.style import estilizar_grafico, ASTRA_COLORS, CATEGORICAL_PALETTE
 
 
-def _histograma_densidade(dados, col_x, col_y, bins=40):
+def _histograma_densidade(dados, col_x, col_y, bins=40, suavizacao=1.2):
+    """Densidade 2D no estilo KDE: histograma fino suavizado por um núcleo gaussiano
+    (KDE por grade, o mesmo método usado por bibliotecas de KDE rápidas)."""
     contagens, bordas_x, bordas_y = np.histogram2d(
         dados[col_x].to_numpy(dtype=float),
         dados[col_y].to_numpy(dtype=float),
         bins=bins
     )
+    if suavizacao:
+        contagens = gaussian_filter(contagens, sigma=suavizacao)
     centros_x = (bordas_x[:-1] + bordas_x[1:]) / 2
     centros_y = (bordas_y[:-1] + bordas_y[1:]) / 2
-    contagens = contagens.T.astype(int)
-    return contagens, centros_x, centros_y
+    return contagens.T, centros_x, centros_y
 
 
 def _escala_densidade(cor, max_contagem):
@@ -30,7 +39,7 @@ def _escala_densidade(cor, max_contagem):
     transparente = f"rgba({vermelho}, {verde}, {azul}, 0)"
     baixa = f"rgba({vermelho}, {verde}, {azul}, 0.18)"
     intensa = f"rgba({vermelho}, {verde}, {azul}, 0.95)"
-    limiar = min(1 / max_contagem, 0.99)
+    limiar = 0.04
     return [[0, transparente], [limiar, baixa], [1, intensa]]
 
 
@@ -59,7 +68,7 @@ def criar_grafico_densidade_por_grupo(
         bins = (bordas_x, bordas_y)
 
     camadas = []
-    maior_contagem = 1
+    maior_contagem = 1e-9
     for grupo in ordem_grupos:
         dados_grupo = dados.loc[dados[col_grupo] == grupo]
         if dados_grupo.empty:
@@ -70,7 +79,7 @@ def criar_grafico_densidade_por_grupo(
             col_y,
             bins=bins
         )
-        maior_contagem = max(maior_contagem, int(histograma[0].max()))
+        maior_contagem = max(maior_contagem, float(histograma[0].max()))
         camadas.append((grupo, mapa_cores[grupo], histograma))
 
     fig = go.Figure()
@@ -84,6 +93,7 @@ def criar_grafico_densidade_por_grupo(
             zmax=maior_contagem,
             showscale=False,
             showlegend=True,
+            zsmooth="best",
             hoverinfo="skip",
             name=grupo,
             legendgroup=grupo
@@ -101,7 +111,7 @@ def criar_grafico_densidade_por_grupo(
                 col_y,
                 bins=bins
             )
-            max_destaques = max(1, int(contagens.max()))
+            max_destaques = max(1e-9, float(contagens.max()))
             fig.add_trace(go.Heatmap(
                 x=centros_x,
                 y=centros_y,
@@ -114,6 +124,7 @@ def criar_grafico_densidade_por_grupo(
                 zmax=max_destaques,
                 showscale=False,
                 showlegend=True,
+                zsmooth="best",
                 hoverinfo="skip",
                 name=label_destaques,
                 legendgroup=label_destaques
@@ -159,7 +170,7 @@ def _criar_grafico_densidade(
             col_x,
             col_y
         )
-        max_contagem = max(1, int(contagens.max()))
+        max_contagem = max(1e-9, float(contagens.max()))
         fig.add_trace(go.Heatmap(
             x=centros_x,
             y=centros_y,
@@ -168,6 +179,7 @@ def _criar_grafico_densidade(
             zmin=0,
             zmax=max_contagem,
             showscale=False,
+            zsmooth="best",
             hoverinfo="skip",
             name="Densidade de estudantes"
         ))
@@ -327,11 +339,23 @@ def criar_grafico_genero(df):
 
     return fig
 
+def _curva_kde(valores, grade):
+    valores = pd.to_numeric(pd.Series(valores), errors="coerce").dropna().to_numpy(dtype=float)
+    if len(valores) < 3 or np.ptp(valores) == 0:
+        return None
+    densidade = gaussian_kde(valores)(grade)
+    # GPA é limitado a [0, 4] e muitos alunos ficam perto de 4,0. Sem correção, a curva "vaza"
+    # para além do limite e some massa na borda; refletir a curva nos limites corrige isso.
+    if grade.min() >= 0 and grade.max() <= 4:
+        kde = gaussian_kde(valores)
+        densidade = densidade + kde(2 * 4 - grade) + kde(-grade)
+    return densidade
+
+
 def criar_grafico_distribuicao_gpa(df):
     fig = px.histogram(
         df,
         x="GPA",
-        nbins=20,
         range_x=[0, 4],
         labels={
             "GPA": "Desempenho acadêmico (GPA)",
@@ -351,9 +375,20 @@ def criar_grafico_distribuicao_gpa(df):
         )
     )
 
+    fig.update_traces(xbins=dict(start=0, end=4, size=0.2))
+    grade = np.linspace(0, 4, 200)
+    kde = _curva_kde(df["GPA"], grade)
+    if kde is not None:
+        fig.add_trace(go.Scatter(
+            x=grade, y=kde * len(df["GPA"].dropna()) * 0.2, mode="lines",
+            name="Curva de densidade (KDE)",
+            line=dict(color=ASTRA_COLORS["accent_rose"], width=2.5),
+            hoverinfo="skip"
+        ))
+
     estilizar_grafico(
         fig,
-        "Distribuição do GPA"
+        "Distribuição do GPA (barras) e curva de densidade (KDE)"
     )
 
     fig.update_layout(
@@ -856,8 +891,8 @@ def criar_grafico_cafe_sono(df):
 
 def criar_grafico_clusters(df, ordem_perfis, mapa_cores_perfis):
     variancia = df.attrs.get('pca_variancia_explicada', [])
-    sufixo_pc1 = f" — {variancia[0] * 100:.1f}% da variância" if len(variancia) > 0 else ""
-    sufixo_pc2 = f" — {variancia[1] * 100:.1f}% da variância" if len(variancia) > 1 else ""
+    sufixo_pc1 = f" — {variancia[0] * 100:.1f}% da variância".replace(".", ",") if len(variancia) > 0 else ""
+    sufixo_pc2 = f" — {variancia[1] * 100:.1f}% da variância".replace(".", ",") if len(variancia) > 1 else ""
     return criar_grafico_densidade_por_grupo(
         df,
         "PC1",
@@ -1061,4 +1096,92 @@ def criar_grafico_dispersao_correlacao(df, coluna_x, coluna_y):
         margin=dict(l=60, r=30, t=70, b=60)
     )
 
+    return fig
+
+
+def criar_grafico_amostra_clusters(df, ordem_perfis, mapa_cores_perfis, tamanho=300,
+                                   col_x="class_attendance_percent", col_y="mental_stress_level"):
+    """Dispersão de uma AMOSTRA pequena (estratificada por perfil) em dois hábitos reais.
+    Mostrar os 10.000 pontos esconde os grupos; a amostra deixa o desenho legível."""
+    total = len(df)
+    fracao = min(1.0, tamanho / max(total, 1))
+    # pandas 3: groupby().apply() descarta a coluna do grupo; por isso a amostra é montada por concat.
+    amostra = pd.concat([
+        g.sample(max(1, round(len(g) * fracao)), random_state=42)
+        for _, g in df.groupby("perfil_cluster")
+    ])
+    fig = px.scatter(
+        amostra, x=col_x, y=col_y, color="perfil_cluster",
+        category_orders={"perfil_cluster": ordem_perfis},
+        color_discrete_map=mapa_cores_perfis,
+        opacity=0.8,
+        hover_data={"GPA": ":.2f", "study_hours_per_day": ":.1f", "sleep_hours": ":.1f"},
+        labels={
+            col_x: "Frequência às aulas (%)", col_y: "Nível de estresse (0 a 10)",
+            "perfil_cluster": "Perfil", "GPA": "GPA",
+            "study_hours_per_day": "Horas de estudo", "sleep_hours": "Horas de sono",
+        },
+    )
+    fig.update_traces(marker=dict(size=7, line=dict(width=0.5, color="#0F172A")))
+    estilizar_grafico(fig, f"AMOSTRA de {len(amostra)} de {total:,} estudantes ({len(amostra) / max(total, 1) * 100:.0f}%)".replace(",", "."))
+    fig.update_layout(
+        legend=dict(orientation="h", yanchor="top", y=-0.22, xanchor="center", x=0.5, font=dict(size=10)),
+        margin=dict(t=55, b=100),
+    )
+    return fig
+
+
+def criar_grafico_kde_gpa_perfis(df, ordem_perfis, mapa_cores_perfis):
+    """Curvas de densidade (KDE) do GPA de cada perfil: mostram o quanto os perfis se sobrepõem."""
+    grade = np.linspace(0, 4, 300)
+    fig = go.Figure()
+    for perfil in ordem_perfis:
+        valores = df.loc[df["perfil_cluster"] == perfil, "GPA"]
+        kde = _curva_kde(valores, grade)
+        if kde is None:
+            continue
+        fig.add_trace(go.Scatter(
+            x=grade, y=kde, mode="lines", name=perfil, fill="tozeroy",
+            line=dict(color=mapa_cores_perfis.get(perfil), width=2),
+            opacity=0.6,
+            hovertemplate="GPA %{x:.2f}<br>densidade %{y:.2f}<extra>" + perfil + "</extra>",
+        ))
+    estilizar_grafico(fig, "Distribuição do GPA por perfil (KDE)")
+    fig.update_layout(
+        xaxis_title="Desempenho acadêmico (GPA)", yaxis_title="Densidade",
+        legend=dict(orientation="h", yanchor="top", y=-0.22, xanchor="center", x=0.5, font=dict(size=10)),
+        margin=dict(t=55, b=100),
+    )
+    return fig
+
+
+def criar_grafico_forca_individual(contribuicoes, base, previsao, rotulos):
+    """Gráfico de força (cascata) de UMA previsão: parte da média do modelo e soma
+    o efeito de cada variável até chegar ao GPA previsto."""
+    itens = sorted(contribuicoes.items(), key=lambda kv: abs(kv[1]), reverse=True)
+    nomes = [rotulos.get(k, k) for k, _ in itens]
+    valores = [float(v) for _, v in itens]
+    fig = go.Figure(go.Waterfall(
+        orientation="h",
+        y=["Média do modelo"] + nomes + ["GPA previsto"],
+        x=[base] + valores + [0],
+        measure=["absolute"] + ["relative"] * len(valores) + ["total"],
+        text=[t.replace(".", ",") for t in [f"{base:.2f}"] + [f"{v:+.2f}" for v in valores] + [
+            f"{previsao:.2f}" if abs(base + sum(valores) - previsao) < 0.005
+            else f"{base + sum(valores):.2f} → {previsao:.2f} (limitado à escala 0 a 4)"
+        ]],
+        textposition="outside",
+        increasing=dict(marker=dict(color="#34D399")),
+        decreasing=dict(marker=dict(color="#F43F5E")),
+        totals=dict(marker=dict(color="#38BDF8")),
+        connector=dict(line=dict(color="#475569", width=1)),
+    ))
+    estilizar_grafico(fig, "Por que o modelo chegou a esse GPA (gráfico de força, SHAP)")
+    menor = min(base, base + min(np.cumsum(valores).min(), 0)) if valores else base
+    maior = max(base, base + max(np.cumsum(valores).max(), 0)) if valores else base
+    folga = max(0.25, (maior - menor) * 0.35)
+    fig.update_layout(
+        xaxis=dict(title="GPA (escala de 0 a 4)", range=[max(0, menor - folga), min(4.6, maior + folga)]),
+        yaxis=dict(autorange="reversed"), showlegend=False, height=420, margin=dict(l=170, t=60),
+    )
     return fig

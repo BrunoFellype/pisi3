@@ -24,18 +24,21 @@ from analysis.correlacoes import (
 )
 from analysis.clusters import executar_kmeans
 from analysis.avancado import (
-    calcular_analises_avancadas, grafico_pca_outliers, grafico_shap, grafico_confusao,
+    calcular_analises_avancadas, grafico_shap, grafico_confusao, grafico_forca_perfis,
 )
-from analysis.predicao import treinar_motor_preditivo, atribuir_perfil, FEATURES_HABITOS_CLUSTER
+from analysis.predicao import (
+    treinar_motor_preditivo, atribuir_perfil, explicar_shap, FEATURES_HABITOS_CLUSTER,
+)
 from analysis.correlacoes import calcular_correlacoes, calcular_matriz_correlacoes
 from data.load import get_Dataset
 from visualization.graphs import (
-    criar_grafico_clusters, criar_grafico_gpa_major, criar_grafico_genero,
+    criar_grafico_gpa_major, criar_grafico_genero,
     criar_grafico_internet, criar_grafico_perfil_clusters, criar_grafico_renda,
     criar_grafico_distribuicao_gpa, criar_grafico_distribuicao_notas,
     criar_grafico_comparacao_modelos, criar_grafico_cotovelo_silhueta,
     criar_grafico_trabalho, criar_heatmap_correlacao,
-    criar_grafico_real_vs_previsto, criar_grafico_dispersao_correlacao
+    criar_grafico_real_vs_previsto, criar_grafico_dispersao_correlacao,
+    criar_grafico_amostra_clusters, criar_grafico_kde_gpa_perfis, criar_grafico_forca_individual,
 )
 from visualization.style import ASTRA_COLORS, estilizar_grafico
 
@@ -367,6 +370,11 @@ def gpa_para_nota(gpa):
     return (gpa / 4) * 10
 
 
+def br(valor, casas=2, sinal=False):
+    """Formata número no padrão brasileiro (vírgula decimal)."""
+    return format(valor, f"{'+' if sinal else ''}.{casas}f").replace(".", ",")
+
+
 def filtered_data(cursos, anos, generos, idade, trabalho, estresse, frequencia, rendas, metodos):
     data = df_raw.copy()
     if cursos:
@@ -639,11 +647,11 @@ A etapa de modelagem preditiva busca estimar o **desempenho acadêmico (GPA)** d
 
 Para isso, o dashboard compara três algoritmos de regressão:
 
-        - **Regressão Ridge:** regressão linear com regularização L2, que reduz a influência de coeficientes excessivamente elevados e melhora a estabilidade das estimativas.
-        - **Random Forest Regressor:** combina diferentes árvores de decisão, permitindo representar relações não lineares entre as variáveis.
-        - **Gradient Boosting (HistGradientBoostingRegressor):** constrói árvores sequencialmente, buscando reduzir os erros produzidos nas etapas anteriores.
+- **Regressão Ridge:** regressão linear com regularização L2, que reduz a influência de coeficientes excessivamente elevados e melhora a estabilidade das estimativas.
+- **Random Forest Regressor:** combina diferentes árvores de decisão, permitindo representar relações não lineares entre as variáveis.
+- **Gradient Boosting (HistGradientBoostingRegressor):** constrói árvores sequencialmente, buscando reduzir os erros produzidos nas etapas anteriores.
 
-        Além dos hábitos e da idade, os modelos recebem o **perfil comportamental** do estudante (K-Means com k = 3 sobre os cinco hábitos, sem o GPA). Esse agrupamento é ajustado apenas no conjunto de treino; os estudantes de teste são classificados nos perfis já aprendidos.
+Além dos hábitos e da idade, os modelos recebem o **perfil comportamental** do estudante (K-Means com k = 3 sobre os cinco hábitos, sem o GPA). Esse agrupamento é ajustado apenas no conjunto de treino; os estudantes de teste são classificados nos perfis já aprendidos.
 
 ### Treinamento e validação
 
@@ -652,9 +660,9 @@ Os dados são divididos em dois conjuntos:
 - **80% para treinamento:** utilizados no ajuste dos modelos.
 - **20% para teste:** reservados para avaliar o desempenho preditivo em observações não utilizadas durante o treinamento.
 
-        A comparação dos algoritmos permite identificar o modelo com melhor desempenho segundo os critérios definidos no motor preditivo. As métricas também são calculadas no treino: se o resultado do treino for muito melhor que o do teste, há indício de sobreajuste.
+A comparação dos algoritmos permite identificar o modelo com melhor desempenho segundo os critérios definidos no motor preditivo. As métricas também são calculadas no treino: se o resultado do treino for muito melhor que o do teste, há indício de sobreajuste.
 
-        A importância das variáveis é medida por **permutação**: embaralha-se uma variável no conjunto de teste e mede-se quanto o R² cai.
+A importância das variáveis é medida de duas formas, no **mesmo modelo** e no **mesmo conjunto de teste**: por **permutação** (embaralha-se uma variável e mede-se quanto o R² cai) e por **SHAP** (quantos pontos de GPA cada variável soma ou tira de cada previsão). As escalas são diferentes; a ordem das variáveis tende a ser a mesma (a aba Análises avançadas compara as duas). No simulador, o gráfico de força (SHAP) muda a cada rotina simulada.
 
 ### Métricas de avaliação
 
@@ -932,6 +940,8 @@ def _tabela_escura(df):
         dados[coluna] = dados[coluna].map(
             lambda valor: rotulos.get(valor, valor) if isinstance(valor, str) else valor
         )
+    for coluna in dados.select_dtypes(include=["float"]).columns:
+        dados[coluna] = dados[coluna].map(lambda v: "" if pd.isna(v) else str(v).replace(".", ","))
     return dash_table.DataTable(
         data=dados.to_dict("records"),
         columns=[
@@ -949,7 +959,8 @@ def layout_analises_avancadas():
     if not SKLEARN_DISPONIVEL:
         return html.P("O pacote scikit-learn não está disponível.", style={"color": "#FBBF24"})
 
-    r = calcular_analises_avancadas(df_raw)
+    motor = obter_motor_preditivo()
+    r = calcular_analises_avancadas(df_raw, motor)
     pca, clf, expl = r["pca"], r["classificacao"], r["explicabilidade"]
     dados = pca["dados"]
     comp, vaz = r["composicao"], r["vazamento"]
@@ -967,8 +978,10 @@ def layout_analises_avancadas():
         for nome, g in [("Perfil 1 (todos)", p1), ("Perfil 1 atípicos", out_p1)]
     ])
 
-    fig_pca = grafico_pca_outliers(dados)
-    estilizar_grafico(fig_pca, "Os 5 hábitos resumidos em 2 eixos (PCA), com atípicos marcados")
+    fig_forca = grafico_forca_perfis(motor)
+    if fig_forca is not None:
+        estilizar_grafico(fig_forca, "Gráfico de força por perfil: o que puxa o GPA previsto de cada grupo")
+        fig_forca.update_layout(height=430, margin=dict(t=110, b=60))
 
     figs_confusao = []
     for nome, m in clf["matrizes"].items():
@@ -978,23 +991,26 @@ def layout_analises_avancadas():
 
     blocos = [
         html.H2("🔬 Análises Avançadas", style={"color": "#38BDF8"}),
-        html.P("Calculadas sobre a base completa (10.000 alunos), ignorando os filtros da barra lateral.",
+        html.P(f"Calculadas sobre a base completa ({len(df_raw):,} alunos), ignorando os filtros da barra lateral.".replace(",", "."),
                style={"color": "#c084fc"}),
 
-        html.H3("1. Redução de dimensionalidade (PCA)", style={"color": "#F8FAFC"}),
+        html.H3("1. Perfis explicados por gráficos de força (SHAP)", style={"color": "#F8FAFC"}),
         html.P(
-            f"Resume os 5 hábitos em 2 eixos que guardam {(var1 + var2) * 100:.2f}% da variação "
-            f"(PC1 {var1 * 100:.1f}% e PC2 {var2 * 100:.1f}%). Silhueta do K-Means (k=3): "
-            f"{pca['sil_orig']:.3f} nos 5 hábitos e {pca['sil_pca']:.3f} nos 2 eixos.",
+            "Em vez de resumir os hábitos em eixos abstratos (PCA), mostramos por que cada perfil tem o GPA "
+            "previsto que tem. Cada barra é a contribuição média da variável (SHAP) para os alunos daquele perfil "
+            f"no conjunto de teste, partindo da média do modelo ({br(motor['shap_base'], 2)}). "
+            "Verde empurra o GPA para cima; vermelho, para baixo.",
             style={"color": "#94A3B8"}),
-        graph(fig_pca),
-        html.P("Peso de cada hábito em cada eixo:", style={"color": "#94A3B8"}),
-        _tabela_escura(pca["cargas"]),
+        graph(fig_forca) if fig_forca is not None else html.P("SHAP indisponível.", style={"color": "#FBBF24"}),
+        html.P(
+            f"Silhueta do K-Means (k=3) nos 5 hábitos: {br(pca['sil_orig'], 3)}. "
+            f"O PCA ({br((var1 + var2) * 100, 1)}% da variação em 2 eixos) fica só como etapa técnica do HDBSCAN abaixo.",
+            style={"color": "#64748B", "fontSize": "0.85rem"}),
 
         html.H3("2. Alunos atípicos (HDBSCAN)", style={"color": "#F8FAFC", "marginTop": "28px"}),
         html.P(
-            f"O HDBSCAN marcou {n_out} alunos ({n_out / len(dados) * 100:.2f}% da base) fora de qualquer região densa. "
-            f"No Perfil 1 (melhor GPA) são {len(out_p1)} alunos ({len(out_p1) / len(p1) * 100:.2f}%): "
+            f"O HDBSCAN marcou {n_out} alunos ({br(n_out / len(dados) * 100, 2)}% da base) fora de qualquer região densa. "
+            f"No Perfil 1 (melhor GPA) são {len(out_p1)} alunos ({br(len(out_p1) / len(p1) * 100, 2)}%): "
             "bons em GPA, mas com hábitos diferentes dos colegas.",
             style={"color": "#94A3B8"}),
         _tabela_escura(comparativo),
@@ -1008,7 +1024,7 @@ def layout_analises_avancadas():
 
         html.H3("3. Vazamento de informações do GPA", style={"color": "#F8FAFC", "marginTop": "28px"}),
         html.P(
-            f"As notas de prova e de trabalhos têm correlação {vaz['corr_prova']:.2f} e {vaz['corr_trabalhos']:.2f} "
+            f"As notas de prova e de trabalhos têm correlação {br(vaz['corr_prova'], 2)} e {br(vaz['corr_trabalhos'], 2)} "
             "com o GPA: são resultados acadêmicos, quase a mesma informação do alvo. Por isso ficam fora de todos "
             "os modelos. A tabela mostra o quanto cada grupo explica o GPA (R² no teste). "
             "O GPA também não entra no K-Means.",
@@ -1017,12 +1033,12 @@ def layout_analises_avancadas():
 
         html.H3("4. Classificação: GPA ≥ 3,5", style={"color": "#F8FAFC", "marginTop": "28px"}),
         html.P(
-            f"{clf['positivos']:.1f}% dos alunos passam do limiar. Comparamos o modelo com e sem "
+            f"{br(clf['positivos'], 1)}% dos alunos passam do limiar. Comparamos o modelo com e sem "
             "balanceamento das classes. Usa só hábitos e idade (sem nota de prova nem trabalhos, para não vazar o GPA).",
             style={"color": "#94A3B8"}),
         _tabela_escura(clf["metricas"]),
         html.Div(figs_confusao, style=GRID_2),
-        html.P("Outros limiares de corte (modelo balanceado). O GPA vai de 0 a 4, então 3,5 equivale a ~8,75 numa escala de 10:",
+        html.P("Outros limiares de corte (modelo balanceado). Na conversão linear para 0 a 10 (GPA × 2,5), 3,5 equivale a 8,75:",
                style={"color": "#94A3B8"}),
         _tabela_escura(r["limiares"]),
 
@@ -1031,14 +1047,24 @@ def layout_analises_avancadas():
 
     if expl["shap"] is not None:
         fig_shap = grafico_shap(expl["shap"])
-        estilizar_grafico(fig_shap, "Quanto cada variável move a previsão do GPA (|SHAP| médio)")
+        estilizar_grafico(fig_shap, f"Quanto cada variável move a previsão do GPA (|SHAP| médio) — {expl['modelo']}")
         blocos.append(graph(fig_shap))
+        blocos.append(html.P(
+            f"SHAP e permutação usam o mesmo modelo do simulador e o mesmo conjunto de teste "
+            f"({len(motor['X_test']):,} alunos). ".replace(",", ".") + "As escalas são diferentes: SHAP mede pontos de GPA; a permutação mede a queda do R², que cresce "
+            "com o quadrado do erro e por isso exagera a variável mais forte. " + (
+                "As posições coincidem nos dois métodos:" if (expl["comparacao"]["Posição SHAP"] == expl["comparacao"]["Posição permutação"]).all()
+                else "As posições diferem em algumas variáveis:"),
+            style={"color": "#94A3B8"}))
+        blocos.append(_tabela_escura(expl["comparacao"]))
     else:
         blocos.append(html.P(expl["aviso"], style={"color": "#FBBF24"}))
 
     blocos.append(html.H3("6. Justiça: o erro é igual entre grupos?", style={"color": "#F8FAFC", "marginTop": "28px"}))
     blocos.append(html.P(
-        "MAE do modelo de GPA por grupo. Valores parecidos indicam que o modelo erra de forma parecida para todos.",
+        f"Erro do modelo de GPA por grupo, no conjunto de teste (MAE geral = {br(expl['mae_geral'], 3)}). "
+        "MAE ÷ MAE geral perto de 1 indica erro parecido para todos. Viés positivo = o modelo superestima o grupo; "
+        "negativo = subestima. Gênero, país e renda não entram no modelo, mas podem se correlacionar com os hábitos.",
         style={"color": "#94A3B8"}))
     for tabela in expl["justica"].values():
         blocos.append(_tabela_escura(tabela))
@@ -1046,10 +1072,10 @@ def layout_analises_avancadas():
     blocos += [
         html.H3("7. Normalização e balanceamento", style={"color": "#F8FAFC", "marginTop": "28px"}),
         html.Ul([
-            html.Li("Normalização: StandardScaler (média 0, desvio 1) nos 5 hábitos antes do PCA e do K-Means, "
+            html.Li("Normalização: StandardScaler (média 0, desvio 1) nos 5 hábitos antes do K-Means (e do PCA usado pelo HDBSCAN), "
                     "e nas variáveis numéricas dos modelos de regressão (junto com imputação pela mediana)."),
             html.Li("Divisão treino/teste: 80/20 com semente 42, feita antes de ajustar scaler, K-Means e modelos."),
-            html.Li(f"Balanceamento: só na classificação (GPA ≥ 3,5 tem {clf['positivos']:.1f}% de positivos). "
+            html.Li(f"Balanceamento: só na classificação (GPA ≥ 3,5 tem {br(clf['positivos'], 1)}% de positivos). "
                     "Comparamos sem balanceamento e com class_weight='balanced' (tabela da seção 4)."),
             html.Li("Regressão do GPA não é balanceada: o alvo é contínuo."),
         ], style={"color": "#94A3B8"}),
@@ -1106,14 +1132,14 @@ def layout_simulador_desempenho():
                 )
             ]),
             html.Div([
-                control_label("Nível de stress mental (0 a 10):"),
+                control_label("Nível de estresse mental (1 a 9, faixa da base):"),
                 dcc.Slider(
                     id="sim-estresse",
-                    min=0,
-                    max=10,
+                    min=1,
+                    max=9,
                     step=0.5,
                     value=4.0,
-                    marks={0: mark_style("Baixo"), 5: mark_style("Médio"), 10: mark_style("Alto")}
+                    marks={1: mark_style("Baixo"), 5: mark_style("Médio"), 9: mark_style("Alto")}
                 )
             ]),
             html.Div([
@@ -1128,14 +1154,14 @@ def layout_simulador_desempenho():
                 )
             ]),
             html.Div([
-                control_label("Idade do estudante:"),
+                control_label("Idade do estudante (18 a 28, faixa da base):"),
                 dcc.Slider(
                     id="sim-idade",
-                    min=17,
-                    max=35,
+                    min=18,
+                    max=28,
                     step=1,
                     value=21,
-                    marks={17: mark_style("17"), 25: mark_style("25"), 35: mark_style("35")}
+                    marks={18: mark_style("18"), 23: mark_style("23"), 28: mark_style("28")}
                 )
             ]),
         ], id="parametros-simulador", style={"display": "grid", "gridTemplateColumns": "repeat(2, minmax(0, 1fr))", "gap": "20px", "marginBottom": "24px"}),
@@ -1208,7 +1234,7 @@ def executar_simulacao(n_clicks, estudo, sono, estresse, frequencia, redes, idad
     if sono < 5.5 and estresse >= 6.0:
         classificacao = "Indício de sobrecarga acadêmica"
         cor_status = "#F43F5E"
-        obs = "Atenção: a combinação de sono reduzido e estresse elevado prejudica o desempenho contínuo."
+        obs = "Atenção: pouco sono com estresse alto é sinal de sobrecarga, mesmo quando o GPA previsto é bom."
     elif gpa >= 3.5:
         classificacao = "Alto desempenho acadêmico"
         cor_status = "#34D399"
@@ -1216,58 +1242,52 @@ def executar_simulacao(n_clicks, estudo, sono, estresse, frequencia, redes, idad
     elif gpa >= 2.5:
         classificacao = "Desempenho intermediário"
         cor_status = "#FBBF24"
-        obs = "Desempenho médio. Aumentar a frequência às aulas e as horas de sono são os fatores de maior ganho potencial."
+        obs = "Desempenho médio. No modelo, as horas de estudo e a frequência às aulas são os fatores que mais elevam o GPA."
     else:
-        classificacao = "Atenção ao Desempenho"
+        classificacao = "Atenção ao desempenho"
         cor_status = "#F43F5E"
-        obs = "Projeção abaixo do coeficiente mínimo de retenção discente."
+        obs = "Projeção abaixo de 2,5: rotina com risco de baixo desempenho."
 
     children = [
         html.Div([
-            metric("Desempenho acadêmico estimado (GPA)", f"{gpa:.2f}"),
+            metric("Desempenho acadêmico estimado (GPA)", f"{br(gpa, 2)}"),
             html.Div([
-                metric("Classificação Projetada", classificacao),
-                html.P(f"Equivalente a {gpa_para_nota(gpa):.2f}/10 na escala decimal. {obs}", 
+                metric("Classificação projetada", classificacao),
+                html.P(f"Equivalente a {br(gpa_para_nota(gpa), 2)}/10 na escala decimal. {obs}", 
                        style={"color": cor_status, "marginTop": "8px", "fontSize": "0.9rem"})
             ])
         ], style=GRID_2),
         html.P(f"Perfil comportamental atribuído automaticamente à simulação: {perfil_simulado}",
                style={"color": "#38BDF8", "fontSize": "0.85rem", "marginTop": "8px"}),
-        html.P("Nota: Estimativa puramente estatística treinada sobre a base de 10.000 estudantes universitários.",
+        html.P(f"Nota: estimativa estatística. O modelo foi treinado com {len(df_raw) - len(motor['X_test']):,} estudantes e testado com outros {len(motor['X_test']):,}.".replace(",", "."),
                style={"color": "#c084fc", "fontSize": "0.85rem", "marginTop": "4px"})
     ]
 
     # ---------------------------------------------------------------------
-    # EXTRAÇÃO DE IMPORTÂNCIA DE VARIÁVEIS (FEATURE_IMPORTANCES_)
+    # GRÁFICO DE FORÇA (SHAP LOCAL): muda a cada rotina simulada.
+    # Mostra quanto cada variável empurra ESTA previsão para cima ou para baixo
+    # a partir da média do modelo. Usa o mesmo modelo vencedor do torneio.
     # ---------------------------------------------------------------------
-    # Caso o estimador vencedor do torneio possua o atributo `feature_importances_`
-    # (ex.: Random Forest), extrai os nomes pós-ColumnTransformer e plota o ranking
-    # percentual das variáveis de maior peso na explicação do GPA.
-    # Importância das variáveis por permutação (calculada no conjunto de teste).
-    # Mede quanto o R² cai quando os valores de uma variável são embaralhados.
-    try:
-        rotulos_variaveis = {
-            "age": "Idade",
-            "social_media_hours": "Horas diárias em redes sociais",
-            "sleep_hours": "Horas de sono por noite",
-            "mental_stress_level": "Nível de estresse",
-            "study_hours_per_day": "Horas de estudo por dia",
-            "class_attendance_percent": "Frequência às aulas (%)",
-            "cluster_perfil": "Perfil Comportamental"
-        }
-        importancia = motor["importancia"].copy()
-        importancia["Variável"] = importancia["Variável"].map(lambda nome: rotulos_variaveis.get(nome, nome))
-        importancia = importancia.sort_values("Queda no R²", ascending=True)
-        fig = px.bar(importancia, x="Queda no R²", y="Variável", orientation="h",
-                     error_x="Desvio",
-                     labels={
-                         "Queda no R²": "Queda no R² ao embaralhar a variável",
-                         "Variável": "Variável"
-                     })
-        estilizar_grafico(fig, f"Importância das Variáveis por Permutação — {motor['nome']}")
+    rotulos_variaveis = {
+        "age": "Idade",
+        "social_media_hours": "Redes sociais (h/dia)",
+        "sleep_hours": "Sono (h/noite)",
+        "mental_stress_level": "Estresse (1 a 9)",
+        "study_hours_per_day": "Estudo (h/dia)",
+        "class_attendance_percent": "Frequência (%)",
+        "cluster_perfil": "Perfil comportamental",
+    }
+    contribuicoes, base = explicar_shap(motor, entrada)
+    if contribuicoes is not None:
+        fig = criar_grafico_forca_individual(contribuicoes.iloc[0].to_dict(), base, gpa, rotulos_variaveis)
         children.append(graph(fig))
-    except Exception:
-        pass
+        children.append(html.P(
+            "Verde soma pontos de GPA; vermelho tira. A soma das barras leva da média do modelo "
+            f"({br(base, 2)}) ao GPA previsto. Modelo: {motor['nome']}. Mude os controles e o gráfico muda junto.",
+            style={"color": "#94A3B8", "fontSize": "0.85rem"}))
+    else:
+        children.append(html.P("Biblioteca 'shap' não instalada: gráfico de força indisponível.",
+                               style={"color": "#FBBF24"}))
 
     return html.Div(children)
 
@@ -1300,7 +1320,7 @@ def layout_visao_geral(data):
             label="Amostra analisada",
             value=f"{estudantes_analisados:,}".replace(",", ".") + " estudantes",
             description=(
-                f"{percentual_amostra:.1f}% do conjunto de dados original"
+                f"{br(percentual_amostra, 1)}% do conjunto de dados original"
             )
         ),
         dashboard_section(
@@ -1309,11 +1329,11 @@ def layout_visao_geral(data):
             [
                 html.Div(
                     [
-                        metric("Desempenho acadêmico médio (GPA)", f"{gpa_medio:.2f}"),
-                        metric("Frequência Média", f"{frequencia_media:.1f}%"),
-                        metric("Estudo Diário", f"{estudo_medio:.1f} h"),
-                        metric("Sono Diário", f"{sono_medio:.1f} h"),
-                        metric("Estresse Médio", f"{estresse_medio:.1f}")
+                        metric("Desempenho acadêmico médio (GPA)", f"{br(gpa_medio, 2)}"),
+                        metric("Frequência média", f"{br(frequencia_media, 1)}%"),
+                        metric("Estudo diário", f"{br(estudo_medio, 1)} h"),
+                        metric("Sono diário", f"{br(sono_medio, 1)} h"),
+                        metric("Estresse médio", f"{br(estresse_medio, 1)}")
                     ],
                     style={
                         "display": "grid",
@@ -1419,7 +1439,7 @@ def layout_habitos_correlacoes(data):
 
     return html.Div([
         html.H2(
-            "Matriz de Correlações & Fatores Críticos",
+            "Matriz de correlações e fatores críticos",
             style={
                 "color": "#F8FAFC",
                 "marginTop": "20px"
@@ -1530,7 +1550,12 @@ def layout_perfis_estudantes(
     silhueta_atual,
     k_clusters
 ):
-    grafico_clusters = criar_grafico_clusters(
+    grafico_clusters = criar_grafico_amostra_clusters(
+        df_cluster,
+        ordem_perfis,
+        mapa_cores_perfis
+    )
+    grafico_kde_gpa = criar_grafico_kde_gpa_perfis(
         df_cluster,
         ordem_perfis,
         mapa_cores_perfis
@@ -1616,17 +1641,25 @@ def layout_perfis_estudantes(
         html.Div([
             metric(
                 f"Coeficiente de silhueta (k={k_clusters})",
-                f"{silhueta_atual:.3f}",
+                f"{br(silhueta_atual, 3)}",
                 qualidade_silhueta
             )
         ], style={
             "marginBottom": "20px",
             "maxWidth": "350px"
         }),
+        html.P(
+            "⚠️ Gráfico de dispersão com AMOSTRA: mostra só cerca de 300 alunos sorteados "
+            "(proporcional ao tamanho de cada perfil, semente 42) em dois dos cinco hábitos, "
+            "frequência e estresse, o par que mais separa os perfis. Com todos os pontos, os grupos "
+            "viram uma mancha só. Médias, tabela e curvas de densidade usam todos os alunos filtrados.",
+            style={"color": "#FBBF24", "fontSize": "0.9rem"}
+        ),
         html.Div([
             graph(grafico_clusters),
-            graph(grafico_perfil)
+            graph(grafico_kde_gpa)
         ], style=GRID_2),
+        graph(grafico_perfil),
         html.H3(
             "Média ± desvio-padrão por perfil (unidades originais)",
             style={"color": "#F8FAFC", "marginTop": "24px"}
@@ -1734,8 +1767,8 @@ def layout_avaliacao_motor_preditivo():
         ),
         html.Div([
             metric("Modelo Ativo", motor["nome"]),
-            metric("Coef. de Determinação (R²)", f"{resultados.iloc[0]['R²']:.3f}"),
-            metric("Erro Médio (MAE)", f"{resultados.iloc[0]['MAE']:.3f}")
+            metric("Coef. de Determinação (R²)", f"{br(resultados.iloc[0]['R²'], 3)}"),
+            metric("Erro médio (MAE)", f"{br(resultados.iloc[0]['MAE'], 3)}")
         ], style={**GRID_3, "marginBottom": "24px"}),
         html.H3(
             "Torneio de Modelos Preditivos",
@@ -1773,12 +1806,12 @@ def layout_avaliacao_motor_preditivo():
                 }
             ),
             dcc.Markdown("""
-                O motor preditivo do ASTRA utiliza uma abordagem de **torneio de algoritmos**:
+O motor preditivo do ASTRA utiliza uma abordagem de **torneio de algoritmos**:
 
-                - **Regressão Ridge:** modelo linear com regularização.
-                - **Random Forest:** combina múltiplas árvores de decisão para capturar relações não lineares.
-                - **Gradient Boosting:** constrói árvores sequencialmente, buscando corrigir erros das etapas anteriores.
-            """, style={
+- **Regressão Ridge:** modelo linear com regularização.
+- **Random Forest:** combina múltiplas árvores de decisão para capturar relações não lineares.
+- **Gradient Boosting:** constrói árvores sequencialmente, buscando corrigir erros das etapas anteriores.
+""", style={
                 "color": "#CBD5E1",
                 "marginTop": "10px",
                 "fontSize": "0.9rem"
@@ -1899,15 +1932,15 @@ def renderizar_conteudo_abas(aba_ativa, cursos, anos, generos, idade, trabalho, 
     adocao_ia = data["favorite_AI_tool"].fillna("None").ne("None").mean() * 100
 
     kpis_header = [
-        html.P(f"Amostra ativa: {len(data):,} estudantes filtrados (de {len(df_raw):,} totais).",
+        html.P(f"Recorte ativo: {len(data):,} estudantes filtrados (de {len(df_raw):,} no total).".replace(",", "."),
                 style={"color": "#c084fc", "marginBottom": "14px"}),
         html.Div([
-            metric("Desempenho acadêmico médio (GPA, escala de 0 a 4)", f"{gpa_medio:.2f}", f"{gpa_medio - 3.0:+.2f} em relação à meta"),
-            metric("Frequência Média", f"{frequencia_media:.1f}%"),
-            metric("Estudo Diário", f"{estudo_medio:.1f} h/dia"),
-            metric("Sono Diário", f"{sono_medio:.1f} h/noite"),
-            metric("Estresse mental", f"{estresse_medio:.1f} / 10"),
-            metric("Adoção de IA", f"{adocao_ia:.1f}%"),
+            metric("Desempenho acadêmico médio (GPA, escala de 0 a 4)", f"{br(gpa_medio, 2)}", f"{br(gpa_medio - 3.0, 2, sinal=True)} em relação à referência 3,0"),
+            metric("Frequência média", f"{br(frequencia_media, 1)}%"),
+            metric("Estudo diário", f"{br(estudo_medio, 1)} h/dia"),
+            metric("Sono diário", f"{br(sono_medio, 1)} h/noite"),
+            metric("Estresse mental", f"{br(estresse_medio, 1)} / 10"),
+            metric("Adoção de IA", f"{br(adocao_ia, 1)}%"),
         ], style={"display": "grid", "gridTemplateColumns": "repeat(6, minmax(0, 1fr))", "gap": "12px", "marginBottom": "24px"})
     ]
 
@@ -1981,8 +2014,8 @@ def renderizar_conteudo_abas(aba_ativa, cursos, anos, generos, idade, trabalho, 
     if aba_ativa == "tab-geral":
         return layout_visao_geral(data)
 
-    return html.Div("Selecione um separador válido.")
+    return html.Div("Selecione uma aba válida.")
 
 
 if __name__ == "__main__":
-    app.run(debug=True, port=8050)
+    app.run(debug=False, port=8050)

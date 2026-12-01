@@ -21,7 +21,7 @@ BASE_DIR = Path(__file__).resolve().parents[1]
 caminho_dados = (
     BASE_DIR
     / "Data"
-    / "global_university_students_performance_habits_10000.csv"
+    / "global_university_students_performance_habits_10000.parquet"
 )
 if not caminho_dados.exists():
     # Caminho alternativo caso executado em subsistema de dashboard
@@ -29,7 +29,7 @@ if not caminho_dados.exists():
         BASE_DIR
         / "ASTRA_Dashboard"
         / "data"
-        / "global_university_students_performance_habits_10000.csv"
+        / "global_university_students_performance_habits_10000.parquet"
     )
 
 # Diretório de destino padronizado para as imagens exportadas
@@ -275,7 +275,7 @@ def main():
         )
 
     print(f"Carregando dataset de: {caminho_dados.resolve()}")
-    df = pd.read_csv(caminho_dados)
+    df = pd.read_parquet(caminho_dados)
     print(f"Dataset carregado com sucesso: {df.shape[0]} registros e {df.shape[1]} atributos.")
 
     # Validação do tamanho amostral conforme citado no artigo (10.000 discentes)

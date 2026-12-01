@@ -33,11 +33,12 @@ HABITOS_SELECIONADOS = [
 
 
 def localizar_dataset() -> Path:
-    """Localiza o arquivo CSV oficial a partir da raiz do repositório."""
+    """Localiza a base oficial (Parquet; CSV como reserva) a partir da raiz do repositório."""
     raiz_repo = Path(__file__).resolve().parent.parent
     caminhos_possiveis = [
+        raiz_repo / "Data" / "global_university_students_performance_habits_10000.parquet",
+        raiz_repo / "ASTRA_Dashboard" / "data" / "global_university_students_performance_habits_10000.parquet",
         raiz_repo / "Data" / "global_university_students_performance_habits_10000.csv",
-        raiz_repo / "ASTRA_Dashboard" / "data" / "global_university_students_performance_habits_10000.csv",
     ]
     for caminho in caminhos_possiveis:
         if caminho.exists():
@@ -47,8 +48,8 @@ def localizar_dataset() -> Path:
 
 def carregar_dados() -> tuple[pd.DataFrame, str]:
     """Carrega o dataset padronizando nomes de colunas e identifica a coluna alvo."""
-    caminho_csv = localizar_dataset()
-    df = pd.read_csv(caminho_csv)
+    caminho = localizar_dataset()
+    df = pd.read_parquet(caminho) if caminho.suffix == ".parquet" else pd.read_csv(caminho)
     df.columns = [col.strip().lower() for col in df.columns]
     coluna_gpa = next(col for col in df.columns if "gpa" in col)
     return df, coluna_gpa

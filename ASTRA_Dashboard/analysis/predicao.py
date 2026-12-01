@@ -56,6 +56,47 @@ def atribuir_perfil(motor, habitos):
     return pd.Series(rotulos, index=habitos.index).map(motor["mapa_perfis"])
 
 
+def _nome_original(nome_transformado, features):
+    """'numericas__sleep_hours' -> 'sleep_hours'; 'categoricas__cluster_perfil_X' -> 'cluster_perfil'."""
+    nome = nome_transformado.split("__", 1)[-1]
+    for feature in features:
+        if nome == feature or nome.startswith(feature + "_"):
+            return feature
+    return nome
+
+
+def explicar_shap(motor, X):
+    """
+    Valores SHAP do MESMO modelo vencedor do torneio, por variável original.
+    Retorna (DataFrame com uma coluna por variável, valor base) ou (None, None).
+    As colunas one-hot do perfil são somadas em 'cluster_perfil'.
+    A soma base + contribuições dá a previsão antes do corte em 0–4.
+    """
+    pipeline = motor["modelo"]
+    prep = pipeline.named_steps["preprocessamento"]
+    estimador = pipeline.named_steps["modelo"]
+    X_t = prep.transform(X[motor["features"]])
+    nomes = [_nome_original(n, motor["features"]) for n in prep.get_feature_names_out()]
+
+    if hasattr(estimador, "coef_"):
+        # Modelo linear: contribuição exata = coef * (x - média do treino)
+        media = motor["media_treino_transformada"]
+        valores = (X_t - media) * estimador.coef_
+        base = float(estimador.intercept_ + media @ estimador.coef_)
+    else:
+        try:
+            import shap
+        except ImportError:
+            return None, None
+        explicador = shap.TreeExplainer(estimador)
+        valores = explicador.shap_values(X_t)
+        base = float(np.ravel(explicador.expected_value)[0])
+
+    por_coluna = pd.DataFrame(valores, columns=nomes, index=X.index)
+    por_variavel = por_coluna.T.groupby(level=0, sort=False).sum().T
+    return por_variavel[[f for f in motor["features"] if f in por_variavel.columns]], base
+
+
 def treinar_motor_preditivo(df):
     """
     Treina e compara modelos para previsão do GPA, alinhado com a clusterização
@@ -239,7 +280,10 @@ def treinar_motor_preditivo(df):
         "Desvio": perm.importances_std,
     }).sort_values("Queda no R²", ascending=False).reset_index(drop=True)
 
-    return {
+    # --------------------------------------------------------
+    # SHAP do mesmo modelo, no mesmo conjunto de teste (comparável à permutação)
+    # --------------------------------------------------------
+    motor = {
         "modelo": melhor_modelo,
         "nome": melhor_modelo_nome,
         "modelos": modelos_treinados,
@@ -249,5 +293,19 @@ def treinar_motor_preditivo(df):
         "features_numericas": features_numericas,
         "X_test": X_test,
         "y_test": y_test,
+        "media_treino_transformada": np.asarray(
+            melhor_modelo.named_steps["preprocessamento"].transform(X_train)
+        ).mean(axis=0),
         **motor_perfil,
     }
+    shap_teste, shap_base = explicar_shap(motor, X_test)
+    motor["shap_teste"] = shap_teste
+    motor["shap_base"] = shap_base
+    if shap_teste is not None:
+        motor["importancia_shap"] = (
+            shap_teste.abs().mean().rename("|SHAP| médio").rename_axis("Variável").reset_index()
+            .sort_values("|SHAP| médio", ascending=False).reset_index(drop=True)
+        )
+    else:
+        motor["importancia_shap"] = None
+    return motor

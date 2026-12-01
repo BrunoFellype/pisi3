@@ -109,10 +109,12 @@ python3 -m venv .venv
 source .venv/bin/activate
 ```
 
-### 3.Instale as dependências
+### 3. Instale as dependências
 ```bash
 pip install -r requirements.txt
 ```
+
+A base de dados fica em formato Parquet (`Data/*.parquet`, lido com `pyarrow`, já incluído no `requirements.txt`). Se o Parquet não existir, o app lê o CSV equivalente.
 
 ### 4. Execute o Dashboard
 ```bash
@@ -133,8 +135,8 @@ relacionada ao desenvolvimento da aplicação mobile.
       │             │
       ▼             ▼
 ┌───────────┐  ┌───────────────┐
-│ Aplicação │  │ Análise Dados │
-│   Mobile  │  │   + Dashboard │
+│ Aplicação │  │ Análise de    │
+│   Mobile  │  │ Dados + Dash. │
 └───────────┘  └───────────────┘
                     │
                     ├── EDA
